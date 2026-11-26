@@ -1,0 +1,21 @@
+{
+  "name": "kingdom",
+  "author": "selbereth",
+  "version": "1.0.0",
+  "keywords": ["pebble-app"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Kingdom",
+    "uuid": "b3e7a1c4-6d2f-4c85-9a0e-1f7d5b8c2e46",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": ["emery", "basalt"],
+    "watchapp": {
+      "watchface": false
+    },
+    "resources": {
+      "media": []
+    }
+  }
+}
