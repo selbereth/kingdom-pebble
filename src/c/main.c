@@ -16,6 +16,15 @@ static char s_msg[560];
 #define COL_HDR PBL_IF_COLOR_ELSE(GColorDarkGreen, GColorBlack)
 #define COL_HL PBL_IF_COLOR_ELSE(GColorImperialPurple, GColorBlack)
 
+// Row text wraps instead of being cut off, so the layout is measured per screen width.
+#define WIDE (PBL_DISPLAY_WIDTH >= 200)
+#define HDR_SEP (WIDE ? "  " : "\n")        // headers that don't fit one line on narrow screens break here
+#define ROW_PAD (WIDE ? 10 : 5)
+#define ROW_MIN_H (WIDE ? 60 : 44)
+#define ROW_GAP (WIDE ? 8 : 2)
+#define ROW_TFONT GFONT(WIDE ? FONT_KEY_GOTHIC_28_BOLD : FONT_KEY_GOTHIC_24_BOLD)
+#define ROW_SFONT GFONT(WIDE ? FONT_KEY_GOTHIC_24 : FONT_KEY_GOTHIC_18)
+
 static void deferred_destroy(void *w) { window_destroy((Window *)w); }
 
 // ---------------------------------------------------------------- persistence
@@ -80,6 +89,12 @@ static void show_text(const char *t) {   // t may be k_msg / k_report: copy firs
 }
 #define SHOWF(...) do { snprintf(s_msg, sizeof(s_msg), __VA_ARGS__); show_text(s_msg); } while (0)
 
+// Pebble app stacks are tiny (about 2 KB) and row/header callbacks run deep inside window pushes,
+// so their larger temporaries live here instead of on the stack.
+static Econ s_econ;
+static EvText s_ev;
+static char s_rt[T_LEN], s_rs[S_LEN], s_hdr[64];
+
 // ---------------------------------------------------------------- generic menu screen
 typedef struct Screen {
   void (*header)(char *b, size_t n);
@@ -91,29 +106,53 @@ typedef struct Screen {
 typedef struct {
   const Screen *sc;
   MenuLayer *menu;
+  Layer *header;       // fixed above the menu, so it stays visible while scrolling
 } SCtx;
 
+static int text_h(const char *t, GFont f, int w) {
+  return graphics_text_layout_get_content_size(t, f, GRect(0, 0, w, 500), GTextOverflowModeWordWrap, GTextAlignmentLeft).h;
+}
+
 static uint16_t sc_rows(MenuLayer *m, uint16_t sec, void *d) { return ((SCtx *)d)->sc->count(); }
-static int16_t sc_hh(MenuLayer *m, uint16_t sec, void *d) { return MENU_CELL_BASIC_HEADER_HEIGHT; }
-static void sc_hdraw(GContext *ctx, const Layer *cell, uint16_t sec, void *d) {
-  char b[48] = "";
-  ((SCtx *)d)->sc->header(b, sizeof(b));
-  GRect r = layer_get_bounds(cell);
+static void sc_hdraw(Layer *l, GContext *ctx) {
+  SCtx *c = *(SCtx **)layer_get_data(l);
+  s_hdr[0] = 0;
+  c->sc->header(s_hdr, sizeof(s_hdr));
+  GRect r = layer_get_bounds(l);
   graphics_context_set_fill_color(ctx, COL_HDR);
   graphics_fill_rect(ctx, r, 0, GCornerNone);
   graphics_context_set_text_color(ctx, GColorWhite);
-  graphics_draw_text(ctx, b, GFONT(FONT_KEY_GOTHIC_14_BOLD), GRect(3, -2, r.size.w - 6, r.size.h + 2),
+  graphics_draw_text(ctx, s_hdr, GFONT(FONT_KEY_GOTHIC_14_BOLD), GRect(3, -2, r.size.w - 6, r.size.h + 2),
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
 }
+// Heights of a row's title and subtitle once wrapped to width w.
+static void row_measure(SCtx *c, int row, int w, int *th, int *sh) {
+  s_rt[0] = s_rs[0] = 0;
+  c->sc->row(row, s_rt, s_rs);
+  *th = text_h(s_rt, ROW_TFONT, w);
+  *sh = s_rs[0] ? text_h(s_rs, ROW_SFONT, w) : 0;
+}
+static int16_t sc_rowh(MenuLayer *m, MenuIndex *idx, void *d) {
+  int th, sh;
+  row_measure(d, idx->row, layer_get_bounds(menu_layer_get_layer(m)).size.w - 2 * ROW_PAD, &th, &sh);
+  int h = th + sh + ROW_GAP;
+  return h > ROW_MIN_H ? h : ROW_MIN_H;
+}
 static void sc_rowdraw(GContext *ctx, const Layer *cell, MenuIndex *idx, void *d) {
-  char t[T_LEN] = "", s[S_LEN] = "";
-  ((SCtx *)d)->sc->row(idx->row, t, s);
-  menu_cell_basic_draw(ctx, cell, t, s[0] ? s : NULL, NULL);
+  int th, sh;
+  GRect b = layer_get_bounds(cell);
+  int w = b.size.w - 2 * ROW_PAD;
+  row_measure(d, idx->row, w, &th, &sh);
+  int y = (b.size.h - th - sh) / 2 - 3;
+  graphics_draw_text(ctx, s_rt, ROW_TFONT, GRect(ROW_PAD, y, w, th + 4), GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+  if (s_rs[0])
+    graphics_draw_text(ctx, s_rs, ROW_SFONT, GRect(ROW_PAD, y + th, w, sh + 4), GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
 }
 static void sc_select(MenuLayer *m, MenuIndex *idx, void *d) {
   SCtx *c = d;
   if (c->sc->select(idx->row)) {
     menu_layer_reload_data(c->menu);
+    layer_mark_dirty(c->header);
     MenuIndex cur = menu_layer_get_selected_index(c->menu);
     int n = c->sc->count();
     if ((int)cur.row >= n) menu_layer_set_selected_index(c->menu, (MenuIndex){0, (uint16_t)(n > 0 ? n - 1 : 0)}, MenuRowAlignCenter, false);
@@ -122,25 +161,36 @@ static void sc_select(MenuLayer *m, MenuIndex *idx, void *d) {
 static void sc_load(Window *w) {
   SCtx *c = window_get_user_data(w);
   Layer *root = window_get_root_layer(w);
-  c->menu = menu_layer_create(layer_get_bounds(root));
+  GRect b = layer_get_bounds(root);
+  s_hdr[0] = 0;
+  c->sc->header(s_hdr, sizeof(s_hdr));
+  int hh = text_h(s_hdr, GFONT(FONT_KEY_GOTHIC_14_BOLD), b.size.w - 6) + 2;
+  c->header = layer_create_with_data(GRect(0, 0, b.size.w, hh), sizeof(SCtx *));
+  *(SCtx **)layer_get_data(c->header) = c;
+  layer_set_update_proc(c->header, sc_hdraw);
+  c->menu = menu_layer_create(GRect(0, hh, b.size.w, b.size.h - hh));
   menu_layer_set_callbacks(c->menu, c, (MenuLayerCallbacks){
-    .get_num_rows = sc_rows, .get_header_height = sc_hh, .draw_header = sc_hdraw,
-    .draw_row = sc_rowdraw, .select_click = sc_select});
+    .get_num_rows = sc_rows, .get_cell_height = sc_rowh, .draw_row = sc_rowdraw, .select_click = sc_select});
 #ifdef PBL_COLOR
   menu_layer_set_normal_colors(c->menu, GColorBlack, GColorWhite);
   menu_layer_set_highlight_colors(c->menu, COL_HL, GColorWhite);
 #endif
   menu_layer_set_click_config_onto_window(c->menu, w);
   layer_add_child(root, menu_layer_get_layer(c->menu));
+  layer_add_child(root, c->header);
 }
 static void sc_appear(Window *w) {
   SCtx *c = window_get_user_data(w);
-  if (c->menu) menu_layer_reload_data(c->menu);
+  if (c->menu) {
+    menu_layer_reload_data(c->menu);
+    layer_mark_dirty(c->header);
+  }
   save_game();
 }
 static void sc_unload(Window *w) {
   SCtx *c = window_get_user_data(w);
   menu_layer_destroy(c->menu);
+  layer_destroy(c->header);
   free(c);
   app_timer_register(0, deferred_destroy, w);
 }
@@ -174,23 +224,20 @@ static void game_over(void) {
 // ---------------------------------------------------------------- event cards
 static const Screen EV_SC;
 static void ev_header(char *b, size_t n) {
-  EvText t;
-  k_event_text(&g, &t);
-  snprintf(b, n, "EVENT: %s", t.title);
+  k_event_text(&g, &s_ev);
+  snprintf(b, n, "EVENT:%s%s", WIDE ? " " : "\n", s_ev.title);
 }
 static int ev_count(void) { return 3; }
 static void ev_row(int i, char *t, char *s) {
-  EvText e;
-  k_event_text(&g, &e);
-  if (i == 0) { snprintf(t, T_LEN, "Read the news"); snprintf(s, S_LEN, "%s", e.title); }
-  else if (i == 1) { snprintf(t, T_LEN, "%s", e.a); snprintf(s, S_LEN, "%s", e.as); }
-  else { snprintf(t, T_LEN, "%s", e.b); snprintf(s, S_LEN, "%s", e.bs); }
+  k_event_text(&g, &s_ev);
+  if (i == 0) { snprintf(t, T_LEN, "Read the news"); snprintf(s, S_LEN, "%s", s_ev.title); }
+  else if (i == 1) { snprintf(t, T_LEN, "%s", s_ev.a); snprintf(s, S_LEN, "%s", s_ev.as); }
+  else { snprintf(t, T_LEN, "%s", s_ev.b); snprintf(s, S_LEN, "%s", s_ev.bs); }
 }
 static bool ev_select(int i) {
   if (i == 0) {
-    EvText e;
-    k_event_text(&g, &e);
-    SHOWF("%s\n\n%s", e.title, e.desc);
+    k_event_text(&g, &s_ev);
+    SHOWF("%s\n\n%s", s_ev.title, s_ev.desc);
     return false;
   }
   if (!k_event(&g, i - 1)) { show_text(k_msg); return false; }
@@ -245,8 +292,8 @@ static void adj_draw(Layer *l, GContext *ctx) {
   switch (s_job) {
     case J_FARM:
       snprintf(l1, sizeof(l1), "Food +%d (%s)", e.food, SEASON_NAME[g.turn & 3]);
-      snprintf(l2, sizeof(l2), "Eaten -%d", e.eat);
-      snprintf(l3, sizeof(l3), "Net %+d", e.food - e.eat);
+      snprintf(l2, sizeof(l2), "Eaten -%d  Net %+d", e.eat, e.food - e.eat);
+      snprintf(l3, sizeof(l3), "Stock %d/%d", g.stock[R_FOOD], k_cap(&g));
       break;
     case J_WOOD: snprintf(l1, sizeof(l1), "Wood +%d", e.wood); snprintf(l2, sizeof(l2), "Stock %d/%d", g.stock[R_WOOD], k_cap(&g)); break;
     case J_MINE:
@@ -273,7 +320,7 @@ static void adj_draw(Layer *l, GContext *ctx) {
   graphics_draw_text(ctx, "ADD", f, GRect(w - 40, 24, 38, 22), GTextOverflowModeFill, GTextAlignmentRight, NULL);
   snprintf(buf, sizeof(buf), "x%d", STEPS[s_step]);
   graphics_draw_text(ctx, buf, f, GRect(w - 40, 46, 38, 22), GTextOverflowModeFill, GTextAlignmentRight, NULL);
-  graphics_draw_text(ctx, "TAKE", f, GRect(w - 40, h - 48, 38, 22), GTextOverflowModeFill, GTextAlignmentRight, NULL);
+  graphics_draw_text(ctx, "TAKE", f, GRect(w - 40, h - (WIDE ? 48 : 24), 38, 22), GTextOverflowModeFill, GTextAlignmentRight, NULL);
 }
 static void adj_up(ClickRecognizerRef r, void *c) {
   int before = g.job[s_job];
@@ -318,29 +365,27 @@ static void push_adjust(int job) {
 
 static const char *const TAX_MOOD[4] = {"happy", "content", "grumbling", "furious"};
 static void alc_header(char *b, size_t n) {
-  Econ e;
-  k_econ(&g, &e);
-  snprintf(b, n, "Idle %d  Food %+d  Gold %+d", k_idle(&g), e.food - e.eat, e.gold);
+  k_econ(&g, &s_econ);
+  snprintf(b, n, "Idle %d  Food %+d%sGold %+d", k_idle(&g), s_econ.food - s_econ.eat, HDR_SEP, s_econ.gold);
 }
 static int alc_count(void) { return NJOB + 2; }
 static void alc_row(int i, char *t, char *s) {
-  Econ e;
-  k_econ(&g, &e);
+  k_econ(&g, &s_econ);
   if (i < NJOB) {
     snprintf(t, T_LEN, "%s  %d", JOB_NAME[i], g.job[i]);
     switch (i) {
-      case J_FARM: snprintf(s, S_LEN, "+%d food next season", e.food); break;
-      case J_WOOD: snprintf(s, S_LEN, "+%d wood", e.wood); break;
-      case J_MINE: snprintf(s, S_LEN, "+%d ore", e.ore); break;
+      case J_FARM: snprintf(s, S_LEN, "+%d food next season", s_econ.food); break;
+      case J_WOOD: snprintf(s, S_LEN, "+%d wood", s_econ.wood); break;
+      case J_MINE: snprintf(s, S_LEN, "+%d ore", s_econ.ore); break;
       case J_GUARD: snprintf(s, S_LEN, "Power %d  Def %d", k_power(&g), k_defense(&g)); break;
-      default: snprintf(s, S_LEN, "+%d knowledge", e.know);
+      default: snprintf(s, S_LEN, "+%d knowledge", s_econ.know);
     }
   } else if (i == NJOB) {
     snprintf(t, T_LEN, "Idle  %d", k_idle(&g));
     snprintf(s, S_LEN, "Pop %d / homes %d", g.pop, k_housing(&g));
   } else {
     snprintf(t, T_LEN, "Taxes: %s", TAX_NAME[g.tax]);
-    snprintf(s, S_LEN, "Gold +%d, people %s", e.tax, TAX_MOOD[g.tax]);
+    snprintf(s, S_LEN, "Gold +%d, people %s", s_econ.tax, TAX_MOOD[g.tax]);
   }
 }
 static bool alc_select(int i) {
@@ -352,7 +397,7 @@ static const Screen ALC_SC = {alc_header, alc_count, alc_row, alc_select};
 
 // ---------------------------------------------------------------- build
 static void bld_header(char *b, size_t n) {
-  snprintf(b, n, "Wood %d Ore %d Gold %d", g.stock[R_WOOD], g.stock[R_ORE], (int)g.gold);
+  snprintf(b, n, "Wood %d  Ore %d%sGold %d", g.stock[R_WOOD], g.stock[R_ORE], HDR_SEP, (int)g.gold);
 }
 static int bld_count(void) { return NBLD + 1; }
 static void bld_row(int i, char *t, char *s) {
@@ -378,9 +423,8 @@ static const Screen BLD_SC = {bld_header, bld_count, bld_row, bld_select};
 
 // ---------------------------------------------------------------- research
 static void res_header(char *b, size_t n) {
-  Econ e;
-  k_econ(&g, &e);
-  snprintf(b, n, "Knowledge +%d/season  Bank %d", e.know, g.kbank);
+  k_econ(&g, &s_econ);
+  snprintf(b, n, "Knowledge +%d%sBank %d", s_econ.know, HDR_SEP, g.kbank);
 }
 static int res_count(void) { return NTECH; }
 static void res_row(int i, char *t, char *s) {
@@ -406,7 +450,7 @@ static int s_fac;
 static void fac_header(char *b, size_t n) {
   char st[32];
   k_fac_status(&g, s_fac, st, sizeof(st));
-  snprintf(b, n, "%s: %s", FAC_NAME[s_fac], st);
+  snprintf(b, n, "%s\n%s", FAC_NAME[s_fac], st);
 }
 static int fac_count(void) { return (g.fac[s_fac].flags & F_VASSAL) ? 1 : NDIP; }
 static void fac_row(int i, char *t, char *s) { k_dip_label(&g, s_fac, i, t, s); }
@@ -510,29 +554,27 @@ static int hub_list(int *a) {
   return n;
 }
 static void hub_header(char *b, size_t n) {
-  snprintf(b, n, "Y%d %s  %dg  Pop %d", g.turn / 4 + 1, SEASON_NAME[g.turn & 3], (int)g.gold, g.pop);
+  snprintf(b, n, "Y%d %s  Pop %d%sGold %d", g.turn / 4 + 1, SEASON_NAME[g.turn & 3], g.pop, HDR_SEP, (int)g.gold);
 }
 static int hub_count(void) { int a[12]; return hub_list(a); }
 static void hub_row(int i, char *t, char *s) {
   int a[12];
   hub_list(a);
-  Econ e;
-  k_econ(&g, &e);
+  k_econ(&g, &s_econ);
   switch (a[i]) {
 #ifdef KINGDOM_DEBUG
     case A_DEBUG: strcpy(t, "DEBUG parity run"); strcpy(s, "logs 40 seasons (see sim.py)"); break;
 #endif
     case A_EVENT: {
-      EvText et;
-      k_event_text(&g, &et);
-      snprintf(t, T_LEN, "! %s", et.title);
+      k_event_text(&g, &s_ev);
+      snprintf(t, T_LEN, "! %s", s_ev.title);
       strcpy(s, "Decision needed");
       break;
     }
     case A_END:
       snprintf(t, T_LEN, "End Season %d/%d", g.turn + 1, MAX_TURN);
       if (g.ev) strcpy(s, "Resolve the event first");
-      else snprintf(s, S_LEN, "Food %+d  Gold %+d", e.food - e.eat, e.gold);
+      else snprintf(s, S_LEN, "Food %+d  Gold %+d", s_econ.food - s_econ.eat, s_econ.gold);
       break;
     case A_ALLOC: strcpy(t, "Allocate"); snprintf(s, S_LEN, "Idle %d  Taxes %s", k_idle(&g), TAX_NAME[g.tax]); break;
     case A_BUILD: strcpy(t, "Build"); snprintf(s, S_LEN, "W%d O%d  %d built", g.stock[R_WOOD], g.stock[R_ORE], k_buildings(&g)); break;

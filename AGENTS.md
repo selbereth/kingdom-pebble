@@ -32,6 +32,10 @@ idle bot 0/40 (always dies). Bots are tighter than humans, so real wins should l
 make them harder first (raise ally thresholds `FAC_ALLY_REL`, `GOLD_WIN`) if play-testing shows it. Not play-tested by a human yet.
 
 ## Gotchas
+- The app stack is tiny (about 2 KB). Menu row/header callbacks run deep inside window pushes: keep `Econ`, `EvText` and
+  text buffers in the static scratch variables in main.c. Putting them back on the stack crashed basalt (2026-11-26).
+- Rows wrap and size themselves (`sc_rowh`); the header is a fixed layer above the menu whose height is measured when the
+  screen opens, so give a header that can grow an explicit break with `HDR_SEP`.
 - No C compiler on this host and auto mode blocked installing one (ziglang from PyPI), so kingdom.c can only run in the emulator.
   Parity proof: build with `-DKINGDOM_DEBUG` (add `#define KINGDOM_DEBUG 1` at the top of main.c; adds a hub row "DEBUG parity run" that logs 40
   seasons with APP_LOG), run `pebble logs --emulator emery`, press SELECT on the row, and diff the `T..` lines against `sim.py parity`.
