@@ -3,6 +3,11 @@
 Menu-driven kingdom / colony sim for Pebble (watchapp, C). Targets emery + basalt. Each turn is a season (80 turns = 20 years):
 allocate workers, set taxes, build, research, deal with 3 AI neighbours, end the season, answer event cards.
 
+## Repo
+- Public: https://github.com/selbereth/kingdom-pebble (branch `main`, published 2026-11-26). Commits use the GitHub noreply
+  email (set in the repo config). `.gitignore` keeps out `build/`, `.lock-waf*` (holds the full shell environment,
+  including session tokens), `.login.log` and `shots/`; README images are in `screenshots/`.
+
 ## Key files
 - `src/c/kingdom.c` / `kingdom.h`: ALL game rules, no Pebble headers. Data tables (`BLD[]`, `TECH[]`, `FD[]` factions) at the top.
   API is `k_*` (k_advance, k_build, k_dip, k_event, ...); text results go into `k_msg` / `k_report`.
